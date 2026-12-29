@@ -48,10 +48,11 @@ String parse_enum_field(uint8_t data[]){
 }
 
 void parse_bluetooth_data(uint8_t page, uint8_t offset, uint8_t* pData, size_t length){
+  if (length < HEADER_SIZE) return;
   char Byte_In_Hex_offset[3];
   char Byte_In_Hex_page[3];
-  sprintf(Byte_In_Hex_offset, "%x", offset);
-  sprintf(Byte_In_Hex_page, "%x", page);
+  snprintf(Byte_In_Hex_offset, sizeof(Byte_In_Hex_offset), "%x", offset);
+  snprintf(Byte_In_Hex_page, sizeof(Byte_In_Hex_page), "%x", page);
   
     switch(pData[1]){
       // range request
@@ -74,15 +75,14 @@ void parse_bluetooth_data(uint8_t page, uint8_t offset, uint8_t* pData, size_t l
               ((2* ((int)bluetti_device_state[i].f_offset - (int)offset + bluetti_device_state[i].f_size)) + HEADER_SIZE) <= length
             ){
     
-                uint8_t data_start = (2* ((int)bluetti_device_state[i].f_offset - (int)offset)) + HEADER_SIZE;
-                uint8_t data_end = (data_start + 2 * bluetti_device_state[i].f_size);
-                uint8_t data_payload_field[data_end - data_start];
-                
-                int p_index = 0;
-                for (int i=data_start; i<= data_end; i++){
-                      data_payload_field[p_index] = pData[i-1];
-                      p_index++;
-                }
+                const size_t start = HEADER_SIZE - 1 +
+                    2 * (bluetti_device_state[i].f_offset - offset);
+                const size_t bytes = 2 * bluetti_device_state[i].f_size;
+                // Exactly the register bytes, with room for a string terminator.
+                uint8_t data_payload_field[2 * INT8_MAX + 1];
+                if (bytes == 0 || bytes >= sizeof(data_payload_field)) continue;
+                memcpy(data_payload_field, pData + start, bytes);
+                data_payload_field[bytes] = 0;
 
                 switch (bluetti_device_state[i].f_type){
                  
@@ -99,8 +99,8 @@ void parse_bluetooth_data(uint8_t page, uint8_t offset, uint8_t* pData, size_t l
                     break;
     
                   case SN_FIELD:  
-                    char sn[16];
-                    sprintf(sn, "%lld", parse_serial_field(data_payload_field));
+                    char sn[21];
+                    snprintf(sn, sizeof(sn), "%llu", parse_serial_field(data_payload_field));
                     publishTopic(bluetti_device_state[i].f_name, String(sn));
                     break;
     

@@ -17,7 +17,9 @@ struct command_handle {
 QueueHandle_t commandHandleQueue;
 QueueHandle_t sendQueue;
 
-unsigned long lastBTMessage = 0;
+static std::atomic<bool> connected{false};
+static std::atomic<unsigned long> lastBTMessage{0};
+static unsigned long lastPoll = 0;
 
 // --- BLE link management ---------------------------------------------------
 // Upstream scanned once at boot and only re-scanned after a *successful* match,
@@ -197,7 +199,11 @@ static void notifyCallback(
 #endif
 
     bt_command_t command_handle;
-    if(xQueueReceive(commandHandleQueue, &command_handle, 500)){
+    // A write acknowledgement must not consume a pending read.
+    if (length >= 5 && pData[1] == 0x03 &&
+        xQueueReceive(commandHandleQueue, &command_handle, 0) == pdTRUE) {
+      if (pData[2] != 2 * (command_handle.len >> 8) || length < 3U + pData[2]) return;
+      lastBTMessage = millis();
       parse_bluetooth_data(command_handle.page, command_handle.offset, pData, length);
     }
    
@@ -281,7 +287,8 @@ bool connectToServer() {
       pRemoteNotifyCharacteristic->registerForNotify(notifyCallback);
 
     connected = true;
-    lastBTMessage = millis();   // start the poll/watchdog clock from the connection, not from boot
+    lastPoll = millis();
+    lastBTMessage = lastPoll;
      #ifdef RELAISMODE
       #ifdef DEBUG
         Serial.println(F("[BT] activate relais contact"));
@@ -311,6 +318,12 @@ void handleBTCommandQueue(){
     
     Serial.println("");
 #endif
+      if (command.field_update_cmd == 0x03 &&
+          xQueueSend(commandHandleQueue, &command, 0) != pdTRUE) {
+        // Missing replies must not block the loop or shift page attribution.
+        pClient->disconnect();
+        return;
+      }
       pRemoteWriteCharacteristic->writeValue((uint8_t*)&command, sizeof(command),true);
  
      };  
@@ -345,7 +358,8 @@ void handleBluetooth(){
   }
 
   // Last resort only: five minutes with no BLE message at all.
-  if ((millis() - lastBTMessage) > (MAX_DISCONNECTED_TIME_UNTIL_REBOOT * 60000)){ 
+  const unsigned long lastReply = lastBTMessage;
+  if ((millis() - lastReply) > (MAX_DISCONNECTED_TIME_UNTIL_REBOOT * 60000)){
     Serial.println(F("[BT] disconnected over allowed limit, reboot device"));
     #ifdef SLEEP_TIME_ON_BT_NOT_AVAIL
         esp_deep_sleep_start();
@@ -357,7 +371,13 @@ void handleBluetooth(){
   if (connected) {
 
     // poll for device state
-    if ( millis() - lastBTMessage > BLUETOOTH_QUERY_MESSAGE_DELAY){
+    if (millis() - lastPoll > BLUETOOTH_QUERY_MESSAGE_DELAY) {
+       // One outstanding read only. After a lost reply reconnect before
+       // issuing a different read, since replies carry no page identifier.
+       if (uxQueueMessagesWaiting(commandHandleQueue)) {
+         if (millis() - lastPoll > 15000) pClient->disconnect();
+         return;
+       }
 
        bt_command_t command;
        command.prefix = 0x01;
@@ -367,8 +387,10 @@ void handleBluetooth(){
        command.len = (uint16_t) bluetti_polling_command[pollTick].f_size << 8;
        command.check_sum = modbus_crc((uint8_t*)&command,6);
 
-       xQueueSend(commandHandleQueue, &command, portMAX_DELAY);
-       xQueueSend(sendQueue, &command, portMAX_DELAY);
+       if (xQueueSend(sendQueue, &command, 0) != pdTRUE) {
+         handleBTCommandQueue();
+         return;
+       }
 
        if (pollTick == sizeof(bluetti_polling_command)/sizeof(device_field_data_t)-1 ){
            pollTick = 0;
@@ -376,7 +398,7 @@ void handleBluetooth(){
            pollTick++;
        }
             
-      lastBTMessage = millis();
+      lastPoll = millis();
     }
 
     handleBTCommandQueue();

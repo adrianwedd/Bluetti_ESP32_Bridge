@@ -8,7 +8,6 @@ extern void publishHAConfig();
 extern void publishDeviceState();
 extern void publishDeviceStateStatus();
 extern void deviceServoPress(int degree);
-extern void handleMQTT();
 extern void initMQTT();
 extern bool isMQTTconnected();
 extern int getPublishErrorCount();

@@ -15,6 +15,7 @@ typedef struct{
 } ESPBluettiSettings;
 
 extern ESPBluettiSettings get_esp32_bluetti_settings();
+unsigned long bridgeBootCount();
 extern void initBWifi(bool resetWifi);
 extern void handleWebserver();
 String processorWebsiteUpdates(const String& var);

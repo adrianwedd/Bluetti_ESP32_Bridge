@@ -1,10 +1,10 @@
 #ifndef BTOOTH_H
 #define BTOOTH_H
 #include "Arduino.h"
+#include <atomic>
 #include "NimBLEDevice.h"
 
 static boolean doConnect = false;
-static boolean connected = false;
 static boolean doScan = false;
 static BLERemoteCharacteristic* pRemoteWriteCharacteristic;
 static BLERemoteCharacteristic* pRemoteNotifyCharacteristic;

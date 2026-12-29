@@ -35,6 +35,5 @@ void loop() {
     handleDisplay();
   #endif
   handleBluetooth();
-  handleMQTT(); 
   handleWebserver();
 }

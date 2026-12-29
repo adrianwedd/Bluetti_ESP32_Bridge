@@ -19,7 +19,7 @@ const char index_html[] PROGMEM = R"rawliteral(
   <div class="topnav">
     <h1>Bluetti MQTT Bridge web server</h1>
     <div class="version">
-      Firmware Version: 0.1.1 (<a href='/update' target='_blank'>Update</a>)
+      Firmware Version: 0.1.1-recovery.1 (<a href='/update' target='_blank'>Update</a>)
     </div>
   </div>
   <div class="content">
@@ -36,6 +36,8 @@ const char index_html[] PROGMEM = R"rawliteral(
       <div class="card">
         <p>Runtime</p>
           <p><span class="reading"></p>
+          <p>Boots in this power session: <span id="boots">%BOOT_COUNT%</span></p>
+          <p>ESP reset reason: <span id="reset_reason">%RESET_REASON%</span></p>
           <p><span id="run">%RUNTIME%</span> ms</span></p>
           <p><span id="run_h">%RUNTIME_H%</span>  h</span></p>
           <p><span id="run_d">%RUNTIME_D%</span>  d</span></p>
@@ -47,7 +49,7 @@ const char index_html[] PROGMEM = R"rawliteral(
           <p>server: <span id="mqtt_ip">%MQTT_IP%</span></p>
           <p>port: <span id="mqtt_port">%MQTT_PORT%</span></p>
           <p>connected: <span id="mqtt_connected">%MQTT_CONNECTED%</span></p>
-          <p>last msg time: <span id="mqtt_last_msg_time">%LAST_MQTT_MSG_TIME%</span></p>
+          <p>last successful publish (ms): <span id="mqtt_last_msg_time">%LAST_MQTT_MSG_TIME%</span></p>
         </span></p>
       </div>
       <div class="card">

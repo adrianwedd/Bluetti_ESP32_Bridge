@@ -7,15 +7,39 @@
 #include "config.h"
 
 #include <WiFi.h>
+#include <atomic>
+#include "MqttRetry.h"
 #include <PubSubClient.h>
 
 WiFiClient mqttClient;  
 PubSubClient client(mqttClient);
-int publishErrorCount = 0;
-unsigned long lastMQTTMessage = 0;
-unsigned long previousDeviceStatePublish = 0;
-unsigned long previousDeviceStateStatusPublish = 0;
-unsigned long previousMqttReconnect = 0;
+// Only the MQTT task touches PubSubClient (including connected() and loop()).
+// NimBLE must never wait for the TCP stack or replay old SOC on reconnect.
+struct Reading {
+  field_names field;
+  char value[64];
+  uint32_t sampled;
+};
+static QueueHandle_t readings = nullptr;
+static std::atomic<bool> online{false};
+static std::atomic<int> publishErrorCount{0};
+static std::atomic<unsigned long> lastMQTTMessage{0};
+static unsigned long previousDeviceStatePublish = 0;
+static unsigned long previousDeviceStateStatusPublish = 0;
+static bool lastReportedBT = false;
+static MqttRetry retry;
+
+static bool publish(const char *topic, const char *value) {
+  if (!client.publish(topic, value)) {
+    ++publishErrorCount;
+    // A failed write on a half-open socket must cause a fresh connection.
+    online = false;
+    mqttClient.stop();
+    return false;
+  }
+  lastMQTTMessage = millis();
+  return true;
+}
 
 String map_field_name(enum field_names f_name){
    switch(f_name) {
@@ -312,12 +336,10 @@ void callback(char* topic, byte* payload, unsigned int length) {
 
   command.len = swap_bytes(strPayload.toInt());
   command.check_sum = modbus_crc((uint8_t*)&command,6);
-  lastMQTTMessage = millis();
-  
   sendBTCommand(command);
 }
 
-void subscribeTopic(enum field_names field_name) {
+bool subscribeTopic(enum field_names field_name) {
 #ifdef DEBUG
   Serial.println("[MQTT] subscribe to topic: " +  map_field_name(field_name));
 #endif
@@ -325,53 +347,18 @@ void subscribeTopic(enum field_names field_name) {
   ESPBluettiSettings settings = get_esp32_bluetti_settings();
 
   sprintf(subscribeTopicBuf, "bluetti/%s/command/%s", settings.bluetti_device_id, map_field_name(field_name).c_str() );
-  client.subscribe(subscribeTopicBuf);
-  lastMQTTMessage = millis();
-
+  return client.subscribe(subscribeTopicBuf);
 }
 
-void publishTopic(enum field_names field_name, String value){
-  char publishTopicBuf[1024];
-  ESPBluettiSettings settings = get_esp32_bluetti_settings();
- 
-#ifdef DEBUG
-  Serial.println("[MQTT] publish topic for field: " +  map_field_name(field_name));
-#endif
-  
-  //sometimes we get empty values / wrong vales - all the time device_type is empty
-  if (map_field_name(field_name) == "device_type" && value.length() < 3){
-
-    //Serial.println(F("[MQTT] Error while publishTopic! 'device_type' can't be empty, reboot device)"));
-    ESP.restart();
-    Serial.println(F("[MQTT] Error while publishTopic! 'device_type' can't be empty, restarting BlueTooth Stack)"));
-   // btResetStack();
-   
-  } 
-  
-  sprintf(publishTopicBuf, "bluetti/%s/state/%s", settings.bluetti_device_id, map_field_name(field_name).c_str() ); 
-  if (strlen(settings.mqtt_server) == 0){
-    AddtoMsgView(String(millis()) +": " + map_field_name(field_name) + " -> " + value); 
-    #ifdef DEBUG
-      Serial.println("[MQTT] No MQTT server specified!");
-    #endif
-  }else{
-    lastMQTTMessage = millis();
-    if (!client.publish(publishTopicBuf, value.c_str() )){
-      publishErrorCount++;
-      #ifdef DEBUG
-        Serial.println("[MQTT] Publish error: " + String(lastMQTTMessage) + ": publish ERROR! " + map_field_name(field_name) + " -> " + value);
-      #endif
-      AddtoMsgView(String(lastMQTTMessage) + ": publish ERROR! " + map_field_name(field_name) + " -> " + value);
-    }
-    else{
-      #ifdef DEBUG
-        Serial.println("[MQTT] Last Message: " + String(lastMQTTMessage) + ": " + map_field_name(field_name) + " -> " + value);
-      #endif
-      AddtoMsgView(String(lastMQTTMessage) + ": " + map_field_name(field_name) + " -> " + value);
-    }
+void publishTopic(enum field_names field_name, String value) {
+  if (!online || !readings) return;
+  Reading sample{field_name, {}, millis()};
+  if (value.length() >= sizeof(sample.value)) {
+    ++publishErrorCount;
+    return;
   }
-  
- 
+  value.toCharArray(sample.value, sizeof(sample.value));
+  if (xQueueSend(readings, &sample, 0) != pdTRUE) ++publishErrorCount;
 }
 
 void publishDeviceState(){
@@ -379,14 +366,11 @@ void publishDeviceState(){
 
   ESPBluettiSettings settings = get_esp32_bluetti_settings();
   sprintf(publishTopicBuf, "bluetti/%s/state/%s", settings.bluetti_device_id, "device" ); 
-  String value = "{\"IP\":\"" + WiFi.localIP().toString() + "\", \"MAC\":\"" + WiFi.macAddress() + "\", \"Uptime\":" + millis() + "}";
+  String value = "{\"IP\":\"" + WiFi.localIP().toString() + "\", \"MAC\":\"" + WiFi.macAddress() + "\", \"Uptime\":" + millis() + ", \"ResetReason\":" + String((int)esp_reset_reason()) + ", \"Boots\":" + bridgeBootCount() + "}";
   #ifdef DEBUG
     Serial.println("[MQTT] PublishingDeviceState: "+value);
   #endif
-  if (!client.publish(publishTopicBuf, value.c_str() )){
-    publishErrorCount++;
-  }
-  lastMQTTMessage = millis();
+  publish(publishTopicBuf, value.c_str());
   previousDeviceStatePublish = millis();
  
 }
@@ -396,32 +380,20 @@ void publishDeviceStateStatus(){
 
   ESPBluettiSettings settings = get_esp32_bluetti_settings();
   sprintf(publishTopicBuf, "bluetti/%s/state/%s", settings.bluetti_device_id, "device_status" ); 
-  String value = "{\"MQTTconnected\":" + String(isMQTTconnected()) + ", \"BTconnected\":" + String(isBTconnected()) + "}"; 
+  lastReportedBT = isBTconnected();
+  String value = "{\"MQTTconnected\":" + String(isMQTTconnected()) + ", \"BTconnected\":" + String(lastReportedBT) + "}";
   #ifdef DEBUG
     Serial.println("[MQTT] PublishingDeviceStateStatus: "+value);
   #endif
-  if (!client.publish(publishTopicBuf, value.c_str() )){
-    publishErrorCount++;
-  }
-  lastMQTTMessage = millis();
+  publish(publishTopicBuf, value.c_str());
   previousDeviceStateStatusPublish = millis();
  
 }
 
-void initMQTT(){
-
-    enum field_names f_name;
-    ESPBluettiSettings settings = get_esp32_bluetti_settings();
+static bool connectBroker(){
+    static const ESPBluettiSettings settings = get_esp32_bluetti_settings();
     Serial.println("[MQTT] init MQTT");
-    if (strlen(settings.mqtt_server) == 0){
-      Serial.println("[MQTT] No MQTT server configured");
-      return;
-    }
-    Serial.print("[MQTT] Connecting to MQTT at: ");
-    Serial.print(settings.mqtt_server);
-    Serial.print(":");
-    Serial.println(F(settings.mqtt_port));
-    
+    client.setSocketTimeout(3);
     client.setServer(settings.mqtt_server, atoi(settings.mqtt_port));
     client.setCallback(callback);
 
@@ -433,68 +405,70 @@ void initMQTT(){
         connect_result = client.connect(connect_id);
     }
     
-    if (connect_result) {
-        
-      Serial.println(F("[MQTT] Connected to MQTT Server... "));
-
-      // subscribe to topics for commands
-      for (int i=0; i< sizeof(bluetti_device_command)/sizeof(device_field_data_t); i++){
-        subscribeTopic(bluetti_device_command[i].f_name);
-      }
-
-      publishDeviceState();
-      publishDeviceStateStatus();
+    if (!connect_result) return false;
+    for (const auto &command : bluetti_device_command) {
+      if (!subscribeTopic(command.f_name)) return false;
     }
-
-    
-      
-};
-
-void handleMQTT(){
-    ESPBluettiSettings settings = get_esp32_bluetti_settings();
-    if (strlen(settings.mqtt_server) == 0){
-      return;
-    }
-    if ((millis() - lastMQTTMessage) > (MAX_DISCONNECTED_TIME_UNTIL_REBOOT * 60000)){ 
-      Serial.println(F("MQTT is disconnected over allowed limit, reboot device"));
-      ESP.restart();
-    }
-      
-    if ((millis() - previousDeviceStatePublish) > (DEVICE_STATE_UPDATE * 60000)){ 
-      publishDeviceState();
-    }
-    if ((millis() - previousDeviceStateStatusPublish) > (DEVICE_STATE_STATUS_UPDATE * 60000)){ 
-      publishDeviceStateStatus();
-    }
-    if (!isMQTTconnected() && publishErrorCount > 5){
-      if ((millis() - previousMqttReconnect) > 5000)
-      {
-        previousMqttReconnect = millis();
-        Serial.println(F("[MQTT] lost connection, try to reconnect"));
-        #ifdef DISPLAYSSD1306
-            disp_setMqttStatus(false);
-        #endif
-        client.disconnect();
-        lastMQTTMessage=0;
-        previousDeviceStatePublish=0;
-        previousDeviceStateStatusPublish=0;
-        publishErrorCount=0;
-        AddtoMsgView(String(millis()) + ": MQTT connection lost, try reconnect");
-        initMQTT();
-      }
-    }
-    
-    client.loop();
+    online = true;
+    publishDeviceState();
+    if (online) publishDeviceStateStatus();
+    return online;
 }
 
-bool isMQTTconnected(){
-    if (client.connected()){
-      return true;
+static void serviceBroker() {
+  if (!online) {
+    if (WiFi.status() != WL_CONNECTED || !retry.due(millis())) return;
+    xQueueReset(readings);
+    if (!connectBroker()) {
+      mqttClient.stop();
+      retry.failed(millis());
+      return;
     }
-    else
-    {
-      return false;
-    }  
+    retry.connected();
+  }
+
+  if (WiFi.status() != WL_CONNECTED || !client.loop()) {
+    online = false;
+    mqttClient.stop();
+    retry.failed(millis());
+    return;
+  }
+
+  Reading sample;
+  const auto settings = get_esp32_bluetti_settings();
+  while (online && xQueueReceive(readings, &sample, 0) == pdTRUE) {
+    if (uint32_t(millis() - sample.sampled) > 5000) continue;
+    char topic[160];
+    snprintf(topic, sizeof(topic), "bluetti/%s/state/%s", settings.bluetti_device_id,
+             map_field_name(sample.field).c_str());
+    bool sent = publish(topic, sample.value);
+    AddtoMsgView(String(millis()) + (sent ? ": " : ": publish ERROR! ") +
+                 map_field_name(sample.field) + " -> " + sample.value);
+  }
+  if (online && millis() - previousDeviceStatePublish > DEVICE_STATE_UPDATE * 60000UL)
+    publishDeviceState();
+  if (online && (lastReportedBT != isBTconnected() ||
+                 millis() - previousDeviceStateStatusPublish > DEVICE_STATE_STATUS_UPDATE * 60000UL))
+    publishDeviceStateStatus();
+  if (!online) retry.failed(millis());
+}
+
+static void mqttTask(void *) {
+  for (;;) {
+    serviceBroker();
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+}
+
+void initMQTT() {
+  if (!get_esp32_bluetti_settings().mqtt_server[0]) return;
+  readings = xQueueCreate(48, sizeof(Reading));
+  if (!readings || xTaskCreate(mqttTask, "mqtt", 8192, nullptr, 1, nullptr) != pdPASS)
+    Serial.println(F("[MQTT] worker allocation failed"));
+}
+
+bool isMQTTconnected() {
+  return online;
 }
 
 int getPublishErrorCount(){

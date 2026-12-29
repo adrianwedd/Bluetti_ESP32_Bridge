@@ -4,6 +4,7 @@
 #include "MQTT.h"
 #include "index.h"  //Web page header file
 #include <EEPROM.h>
+#include <mutex>
 #include <WiFiManager.h>
 #include <ESPAsyncWebServer.h> // https://github.com/me-no-dev/ESPAsyncWebServer/archive/master.zip
 #include <AsyncTCP.h> // https://github.com/me-no-dev/AsyncTCP/archive/master.zip
@@ -16,9 +17,14 @@ AsyncEventSource events("/events");
 
 unsigned long lastTimeWebUpdate = 0;  
 
-String lastMsg = ""; 
+static std::mutex logMutex;
+static String lastMsg;
+// RTC RAM only. Power loss starts a new series, no flash wear.
+RTC_NOINIT_ATTR static uint32_t rtcMagic;
+RTC_NOINIT_ATTR static uint32_t rtcBoots;
+unsigned long bridgeBootCount() { return rtcBoots; }
 
-bool msgViewerDetails = false;
+static std::atomic<bool> msgViewerDetails{false};
 bool shouldSaveConfig = false;
 int wifiReconnectCounter = 0;
 
@@ -60,6 +66,11 @@ void setWiFiPowerSavingMode(){
 }
 
 void initBWifi(bool resetWifi){
+  if (esp_reset_reason() == ESP_RST_POWERON || rtcMagic != 0x424F4F54) {
+    rtcMagic = 0x424F4F54;
+    rtcBoots = 0;
+  }
+  ++rtcBoots;
 
   eeprom_read();
 
@@ -256,7 +267,12 @@ void handleWebserver() {
     events.send(String(isBTconnected()).c_str(),"bt_connected",millis());
     events.send(String(getLastBTMessageTime()).c_str(),"bt_last_msg_time",millis());
     if(msgViewerDetails){
-      events.send(lastMsg.c_str(),"last_msg",millis());
+      String snapshot;
+      {
+        std::lock_guard<std::mutex> lock(logMutex);
+        snapshot = lastMsg;
+      }
+      events.send(snapshot.c_str(),"last_msg",millis());
     } 
     
     lastTimeWebUpdate = millis();
@@ -277,6 +293,12 @@ String processorWebsiteUpdates(const String& var){
   }
   else if(var == "MAC"){
     return String(WiFi.macAddress());
+  }
+  else if(var == "BOOT_COUNT"){
+    return String(bridgeBootCount());
+  }
+  else if(var == "RESET_REASON"){
+    return String((int)esp_reset_reason());
   }
   else if(var == "RUNTIME"){
     return String(millis());
@@ -331,6 +353,7 @@ String processorWebsiteUpdates(const String& var){
 }
 
 void AddtoMsgView(String data){
+  std::lock_guard<std::mutex> lock(logMutex);
   
   String tempMsg = "";
   
